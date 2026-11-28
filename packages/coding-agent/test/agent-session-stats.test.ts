@@ -6,9 +6,10 @@ import {
 	type ToolResultMessage,
 	type Usage,
 } from "@earendil-works/pi-ai/compat";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { CacheWarmer } from "../src/core/cache-warmer.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { getUsageCostBreakdown } from "../src/core/usage-totals.ts";
@@ -67,7 +68,9 @@ function createToolResultMessage(usage: Usage): ToolResultMessage {
 	};
 }
 
-async function createSession() {
+async function createSession(
+	cacheWarmer?: (sessionManager: SessionManager, settingsManager: SettingsManager) => CacheWarmer,
+) {
 	const settingsManager = SettingsManager.inMemory();
 	const sessionManager = SessionManager.inMemory();
 	const authStorage = AuthStorage.inMemory();
@@ -88,6 +91,7 @@ async function createSession() {
 		cwd: process.cwd(),
 		modelRuntime: getModelRuntime(await createInMemoryModelRegistry(authStorage)),
 		resourceLoader: createTestResourceLoader(),
+		cacheWarmer: cacheWarmer?.(sessionManager, settingsManager),
 	});
 
 	return { session, sessionManager };
@@ -98,6 +102,71 @@ function syncAgentMessages(session: AgentSession, sessionManager: SessionManager
 }
 
 describe("AgentSession.getSessionStats", () => {
+	afterEach(() => vi.useRealTimers());
+
+	it("recomputes the cache expiry from persisted history without live warming", async () => {
+		const { session, sessionManager } = await createSession();
+
+		try {
+			sessionManager.appendMessage(createUserMessage("hello", 1));
+			sessionManager.appendMessage({
+				...createAssistantMessage("hi", 200, 60_000),
+				usage: { ...createUsage(200), cacheWrite: 200 },
+			});
+			syncAgentMessages(session, sessionManager);
+
+			const { generatedAt, ...cache } = session.getSessionStats().cache;
+			expect(cache).toEqual({ status: "tracked", expiresAt: "1970-01-01T00:06:00.000Z" });
+			expect(Number.isNaN(Date.parse(generatedAt))).toBe(false);
+		} finally {
+			session.dispose();
+		}
+	});
+
+	it("emits cache_status only when the projected expiry changes", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(0);
+		let warmer: CacheWarmer | undefined;
+		const { session, sessionManager } = await createSession((sessionManager, settingsManager) => {
+			settingsManager.setCacheWarmingMode("idle");
+			const models = {
+				streamSimple: () => {
+					throw new Error("the test ends before the first refresh");
+				},
+			};
+			warmer = new CacheWarmer(models, sessionManager, () => settingsManager.getCacheWarmingMode());
+			return warmer;
+		});
+		const events: unknown[] = [];
+		session.subscribe((event) => {
+			if (event.type === "cache_status") events.push(event);
+		});
+
+		try {
+			sessionManager.appendMessage(createUserMessage("hello", 0));
+			// NOTE: A 400k-token prompt is worth warming while idle, so the projection spans the idle limit.
+			sessionManager.appendMessage({
+				...createAssistantMessage("hi", 400_000, 0),
+				usage: { ...createUsage(0), cacheRead: 400_000 },
+			});
+			warmer?.start({ model, context: { messages: [] }, options: {} }, () => true);
+			warmer?.onModeChanged();
+
+			expect(events).toEqual([
+				{
+					type: "cache_status",
+					cache: {
+						status: "tracked",
+						expiresAt: "1970-01-01T00:50:00.000Z",
+						generatedAt: "1970-01-01T00:00:00.000Z",
+					},
+				},
+			]);
+		} finally {
+			session.dispose();
+		}
+	});
+
 	it("exposes the current context usage alongside token totals", async () => {
 		const { session, sessionManager } = await createSession();
 

@@ -63,7 +63,7 @@ import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
-import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
+import { type CacheStatus, type CacheWarmer, type CacheWarmingStatus, getCacheStatus } from "./cache-warmer.ts";
 import {
 	type CompactionPreparation,
 	type CompactionResult,
@@ -204,6 +204,7 @@ export type AgentSessionEvent =
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
+	| { type: "cache_status"; cache: CacheStatus }
 	| {
 			type: "compaction_end";
 			reason: "manual" | "threshold" | "overflow";
@@ -257,7 +258,10 @@ export interface AgentSessionConfig {
 	/** Canonical model/auth runtime used by coding-agent internals. */
 	modelRuntime: ModelRuntime;
 	/** Keeps the prompt cache entry of the last session request warm. */
-	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	cacheWarmer?: Pick<
+		CacheWarmer,
+		"cancel" | "status" | "projectedExpiresAt" | "onAgentSettled" | "onModeChanged" | "onWarmed" | "onStatusChanged"
+	>;
 	/** Initial active built-in tool names. Default: [read, bash, edit, write] */
 	initialActiveToolNames?: string[];
 	/**
@@ -342,6 +346,7 @@ export interface SessionStats {
 	};
 	cost: number;
 	contextUsage?: ContextUsage;
+	cache: CacheStatus;
 }
 
 interface ToolDefinitionEntry {
@@ -445,7 +450,11 @@ export class AgentSession {
 	private _extensionErrorUnsubscriber?: () => void;
 
 	private _modelRuntime: ModelRuntime;
-	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	private _lastCacheStatusKey: string | undefined;
+	private _cacheWarmer?: Pick<
+		CacheWarmer,
+		"cancel" | "status" | "projectedExpiresAt" | "onAgentSettled" | "onModeChanged" | "onWarmed" | "onStatusChanged"
+	>;
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -473,6 +482,7 @@ export class AgentSession {
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer) {
 			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
+			this._cacheWarmer.onStatusChanged = () => this._emitCacheStatusIfChanged();
 		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
 		this._initialActiveToolNames = config.initialActiveToolNames;
@@ -1020,6 +1030,15 @@ export class AgentSession {
 		}
 	}
 
+	/** Emit `cache_status` only when the payload, ignoring `generatedAt`, differs from the last one emitted. */
+	private _emitCacheStatusIfChanged(): void {
+		const cache = this.cacheStatus;
+		const key = `${cache.status} ${cache.expiresAt}`;
+		if (key === this._lastCacheStatusKey) return;
+		this._lastCacheStatusKey = key;
+		this._emit({ type: "cache_status", cache });
+	}
+
 	private _emitQueueUpdate(): void {
 		this._emit({
 			type: "queue_update",
@@ -1144,6 +1163,7 @@ export class AgentSession {
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
 				this._lastAssistantMessage = assistantMsg;
+				this._emitCacheStatusIfChanged();
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempted = false;
 				}
@@ -1384,6 +1404,7 @@ export class AgentSession {
 		this._eventListeners = [];
 		if (this._cacheWarmer) {
 			this._cacheWarmer.onWarmed = undefined;
+			this._cacheWarmer.onStatusChanged = undefined;
 			this._cacheWarmer.cancel();
 		}
 		cleanupSessionResources(this.sessionId);
@@ -1406,6 +1427,11 @@ export class AgentSession {
 	/** Current cache-warming state and the policy inputs that produced it. */
 	get cacheWarmingStatus(): CacheWarmingStatus | undefined {
 		return this._cacheWarmer?.status;
+	}
+
+	/** Final prompt cache expiry of the current model's entry, including warming still expected. */
+	get cacheStatus(): CacheStatus {
+		return getCacheStatus(this.sessionManager.getBranch(), this.model, this._cacheWarmer?.projectedExpiresAt);
 	}
 
 	/** Persist the cache-warming mode and immediately reconcile active warming. */
@@ -2419,6 +2445,7 @@ export class AgentSession {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
+		this._emitCacheStatusIfChanged();
 		await this._extensionRunner.emit({
 			type: "model_select",
 			model: nextModel,
@@ -4121,6 +4148,7 @@ export class AgentSession {
 				summaryEntry,
 				fromExtension: summaryText ? fromExtension : undefined,
 			});
+			this._emitCacheStatusIfChanged();
 
 			// Emit to custom tools
 
@@ -4207,6 +4235,7 @@ export class AgentSession {
 			},
 			cost: usageTotals.cost,
 			contextUsage: this.getContextUsage(),
+			cache: this.cacheStatus,
 		};
 	}
 

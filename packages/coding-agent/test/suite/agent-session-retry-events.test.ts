@@ -283,6 +283,8 @@ describe("AgentSession retry and event characterization", () => {
 			"message_start:assistant",
 			"message_update",
 			"message_end:assistant",
+			// NOTE: The first assistant message sets the cache status, and later unchanged ones are deduplicated.
+			"cache_status",
 			"turn_end",
 			"agent_end",
 			"agent_settled",
@@ -322,6 +324,7 @@ describe("AgentSession retry and event characterization", () => {
 			"message_start:assistant",
 			"message_update",
 			"message_end:assistant",
+			"cache_status",
 			"tool_execution_start:echo",
 			"tool_execution_end:echo",
 			"message_start:toolResult",

@@ -557,6 +557,11 @@ Response:
       "tokens": 60000,
       "contextWindow": 200000,
       "percent": 30
+    },
+    "cache": {
+      "status": "tracked",
+      "expiresAt": "2026-11-27T14:59:10.000Z",
+      "generatedAt": "2026-11-27T14:27:12.418Z"
     }
   }
 }
@@ -565,6 +570,16 @@ Response:
 `tokens` and `cost` include assistant messages, usage reported by tools, and compaction/branch-summary generation across the full session. `contextUsage` contains the actual current context-window estimate used for compaction and footer display.
 
 `contextUsage` is omitted when no model or context window is available. `contextUsage.tokens` and `contextUsage.percent` are `null` immediately after compaction until a fresh post-compaction assistant response provides valid usage data.
+
+`cache` estimates when the current model's provider prompt cache entry expires if no further turn arrives. Every key is always present:
+
+| Field | Meaning |
+|---|---|
+| `status` | `tracked` when an assistant message or cache-warming refresh for the current model read or wrote the cache on this branch, `none` when none did, and `unsupported` when the model has no known cache lifetime. |
+| `expiresAt` | RFC 3339 final expiry, including refreshes that idle [cache warming](settings.md) is still expected to send. `null` unless `status` is `tracked`, and may be in the past. |
+| `generatedAt` | RFC 3339 time Pi built the payload, so a client can correct for clock skew. |
+
+The [`cache_status`](json.md#queue-and-state-events) event sends the same shape whenever it changes.
 
 ### export_html
 

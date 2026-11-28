@@ -18,6 +18,7 @@ import {
 	type CacheWarmRequest,
 	formatCacheWarmingStatus,
 	formatCacheWarmingUsage,
+	getCacheStatus,
 	getCacheWarmingDelayMs,
 	getPromptCacheTtlMs,
 	isReplayable,
@@ -307,6 +308,71 @@ describe("cache warming", () => {
 		failed.warmer.cancel();
 	});
 
+	it("projects every idle refresh up to the 45-minute limit after the last real request", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(0);
+		// NOTE: A 400k-token prompt is worth warming at the idle continuation probability.
+		const { warmer, calls } = fakeRuntime({ branch: branchWithPrompt(400_000) });
+
+		warmer.start(request(), current);
+		warmer.onAgentSettled();
+		const projected = warmer.projectedExpiresAt;
+		await vi.advanceTimersByTimeAsync(2_700_000);
+
+		// NOTE: Refreshes land every 4m30s, so the tenth lands exactly on the limit and expires 5 minutes later.
+		expect({
+			projected,
+			refreshes: calls.length,
+			afterLimit: warmer.projectedExpiresAt,
+			reason: warmer.status.reason,
+		}).toEqual({
+			projected: 3_000_000,
+			refreshes: 10,
+			afterLimit: undefined,
+			reason: "45-minute idle safety limit reached",
+		});
+	});
+
+	it("drops the last projected refresh once slow refreshes push it past the idle limit", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(0);
+		const { warmer } = fakeRuntime({
+			branch: branchWithPrompt(400_000),
+			result: async (model) => {
+				await new Promise((resolve) => setTimeout(resolve, 1_000));
+				return response(model);
+			},
+		});
+
+		warmer.start(request(), current);
+		warmer.onAgentSettled();
+		const beforeRefresh = warmer.projectedExpiresAt;
+		await vi.advanceTimersByTimeAsync(271_000);
+
+		// NOTE: The next refresh is timed from the first one's completion at 4m31s, so only seven more fit.
+		expect([beforeRefresh, warmer.projectedExpiresAt]).toEqual([3_000_000, 2_731_000]);
+		warmer.cancel();
+	});
+
+	it("projects no refreshes when warming would stop at settle or at the next idle decision", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(0);
+		const streaming = fakeRuntime({ mode: "streaming", branch: branchWithPrompt(400_000) });
+		streaming.warmer.start(request(), current);
+		// NOTE: 100k tokens is worth warming while streaming but not at the idle continuation probability.
+		const unprofitableIdle = fakeRuntime({ branch: branchWithPrompt(100_000) });
+		unprofitableIdle.warmer.start(request(), current);
+		const idle = fakeRuntime({ branch: branchWithPrompt(400_000) });
+		idle.warmer.start(request(), current);
+
+		expect([
+			streaming.warmer.projectedExpiresAt,
+			unprofitableIdle.warmer.projectedExpiresAt,
+			idle.warmer.projectedExpiresAt,
+		]).toEqual([undefined, undefined, 3_000_000]);
+		for (const runtime of [streaming, unprofitableIdle, idle]) runtime.warmer.cancel();
+	});
+
 	it("formats status and usage entries", () => {
 		const decision: CacheWarmingDecision = {
 			phase: "idle",
@@ -332,6 +398,51 @@ describe("cache warming", () => {
 			"extension override",
 		);
 		expect(formatCacheWarmingUsage(entry)).toBe("Cache warmed (extension override): $0.029497");
+	});
+});
+
+describe("getCacheStatus", () => {
+	it("tracks the newest current-model entry that read or wrote the cache", () => {
+		const branch: SessionEntry[] = [
+			assistantEntry(adaptiveModel, 100_000, { cacheRead: 0, cacheWrite: 400 }),
+			usageEntry(adaptiveModel, 200_000, { cacheRead: 400, cacheWrite: 0 }),
+			// NOTE: Another model cannot read this model's entry.
+			assistantEntry(openaiModel, 300_000, { cacheRead: 400, cacheWrite: 0 }),
+			// NOTE: A failed request reports no cache usage, so it leaves the previous entry in place.
+			assistantEntry(adaptiveModel, 400_000, { cacheRead: 0, cacheWrite: 0 }),
+		];
+
+		expect(getCacheStatus(branch, adaptiveModel, undefined, 500_000)).toEqual({
+			status: "tracked",
+			expiresAt: "1970-01-01T00:08:20.000Z",
+			generatedAt: "1970-01-01T00:08:20.000Z",
+		});
+	});
+
+	it("extends the entry expiry by projected warming but never shortens it", () => {
+		const branch = [assistantEntry(adaptiveModel, 100_000, { cacheRead: 400, cacheWrite: 0 })];
+
+		expect([
+			getCacheStatus(branch, adaptiveModel, 3_100_000, 100_000),
+			getCacheStatus(branch, adaptiveModel, 200_000, 100_000),
+		]).toEqual([
+			{ status: "tracked", expiresAt: "1970-01-01T00:51:40.000Z", generatedAt: "1970-01-01T00:01:40.000Z" },
+			{ status: "tracked", expiresAt: "1970-01-01T00:06:40.000Z", generatedAt: "1970-01-01T00:01:40.000Z" },
+		]);
+	});
+
+	it("reports an untouched cache and a model without a known lifetime", () => {
+		const branch = [assistantEntry(adaptiveModel, 100_000, { cacheRead: 0, cacheWrite: 0 })];
+
+		expect([
+			getCacheStatus(branch, adaptiveModel, undefined, 0),
+			getCacheStatus(branch, unknownModel, undefined, 0),
+			getCacheStatus(branch, undefined, undefined, 0),
+		]).toEqual([
+			{ status: "none", expiresAt: null, generatedAt: "1970-01-01T00:00:00.000Z" },
+			{ status: "unsupported", expiresAt: null, generatedAt: "1970-01-01T00:00:00.000Z" },
+			{ status: "unsupported", expiresAt: null, generatedAt: "1970-01-01T00:00:00.000Z" },
+		]);
 	});
 });
 
@@ -364,3 +475,30 @@ describe("ExtensionRunner.emitCacheWarmingDecision", () => {
 		expect(await runner.emitCacheWarmingDecision(event)).toBe("stop");
 	});
 });
+
+function assistantEntry(
+	model: Model<Api>,
+	timestamp: number,
+	cache: Pick<Usage, "cacheRead" | "cacheWrite">,
+): SessionEntry {
+	return {
+		type: "message",
+		id: `assistant-${timestamp}`,
+		parentId: null,
+		timestamp: new Date(timestamp).toISOString(),
+		message: { ...response(model, "stop"), usage: { ...warmUsage, ...cache }, timestamp },
+	};
+}
+
+function usageEntry(model: Model<Api>, timestamp: number, cache: Pick<Usage, "cacheRead" | "cacheWrite">): UsageEntry {
+	return {
+		type: "usage",
+		id: `usage-${timestamp}`,
+		parentId: null,
+		timestamp: new Date(timestamp).toISOString(),
+		kind: "cache_warm",
+		provider: model.provider,
+		model: model.id,
+		usage: { ...warmUsage, ...cache },
+	};
+}

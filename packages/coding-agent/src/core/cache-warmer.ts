@@ -15,7 +15,7 @@ import type { CacheWarmingMode } from "./settings-manager.ts";
 /** Streaming warming never continues past this long after the real request that started it. */
 const MAX_WARMING_AGE_MS = 60 * 60_000;
 /** Idle warming uses a shorter horizon because continuation estimates become less reliable with age. */
-const MAX_IDLE_WARMING_AGE_MS = 30 * 60_000;
+const MAX_IDLE_WARMING_AGE_MS = 45 * 60_000;
 /** A refresh is sent only when it is expected to save at least this many dollars. */
 const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
 /**
@@ -131,6 +131,59 @@ export interface CacheWarmingStatus {
 	extensionOverride?: boolean;
 }
 
+/** Prompt cache expiry of the current model's entry, as sent over RPC. */
+export interface CacheStatus {
+	/**
+	 * "tracked": an entry for the current model exists. "none": the model never
+	 * touched the cache on this branch. "unsupported": the model has no known lifetime.
+	 */
+	status: "tracked" | "none" | "unsupported";
+	/** RFC 3339 final expiry including projected warming, null unless tracked. May be in the past. */
+	expiresAt: string | null;
+	/** RFC 3339 time the payload was built, so a client can correct clock skew. */
+	generatedAt: string;
+}
+
+/**
+ * Final prompt cache expiry for `model` if no further real request arrives.
+ * The newest branch entry for the model that read or wrote the cache sets the
+ * base expiry, and a live warming run's `projectedExpiresAt` can only extend it.
+ */
+export function getCacheStatus(
+	branch: SessionEntry[],
+	model: Model<Api> | undefined,
+	projectedExpiresAt: number | undefined,
+	now = Date.now(),
+): CacheStatus {
+	const generatedAt = new Date(now).toISOString();
+	const ttlMs = model ? getPromptCacheTtlMs(model, undefined) : undefined;
+	if (!model || ttlMs === undefined) return { status: "unsupported", expiresAt: null, generatedAt };
+	const refreshedAt = lastCacheRefreshAt(branch, model);
+	if (refreshedAt === undefined) return { status: "none", expiresAt: null, generatedAt };
+	const expiresAt = Math.max(refreshedAt + ttlMs, projectedExpiresAt ?? 0);
+	return { status: "tracked", expiresAt: new Date(expiresAt).toISOString(), generatedAt };
+}
+
+/**
+ * Time the provider last reset `model`'s entry. An assistant message's
+ * timestamp is its request start, and a usage entry's is when the refresh
+ * finished, which overestimates by the refresh duration.
+ */
+function lastCacheRefreshAt(branch: SessionEntry[], model: Model<Api>): number | undefined {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			const message = entry.message;
+			if (message.provider !== model.provider || message.model !== model.id) continue;
+			if (message.usage.cacheRead + message.usage.cacheWrite > 0) return message.timestamp;
+		} else if (entry.type === "usage" && entry.kind === "cache_warm") {
+			if (entry.provider !== model.provider || entry.model !== model.id) continue;
+			if (entry.usage.cacheRead + entry.usage.cacheWrite > 0) return Date.parse(entry.timestamp);
+		}
+	}
+	return undefined;
+}
+
 /** The request whose prompt cache entry should be kept warm, exactly as it was sent. */
 export interface CacheWarmRequest {
 	model: Model<Api>;
@@ -169,6 +222,8 @@ export class CacheWarmer {
 	private readonly decide: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
 	/** Called with the persisted usage entry after each successful refresh. */
 	onWarmed?: (entry: UsageEntry) => void;
+	/** Called after every schedule, refresh start, and stop, when `status` and `projectedExpiresAt` can change. */
+	onStatusChanged?: () => void;
 
 	constructor(
 		models: Pick<ModelRuntime, "streamSimple">,
@@ -199,6 +254,24 @@ export class CacheWarmer {
 			decision,
 			extensionOverride: run.extensionOverride,
 		};
+	}
+
+	/**
+	 * Entry expiry after the last refresh still expected if no further real
+	 * request arrives. It uses the idle horizon and decision even while the agent
+	 * runs, and is undefined when the run would stop at its next refresh or the
+	 * mode stops it at settle.
+	 */
+	get projectedExpiresAt(): number | undefined {
+		if (this.getMode() !== "idle") return undefined;
+		const run = this.run;
+		if (!run || !run.isCurrent()) return undefined;
+		const decision = this.evaluate({ ...run, phase: "idle" });
+		if (!decision.economicsAvailable || decision.action === "stop") return undefined;
+		const deadline = run.startedAt + MAX_IDLE_WARMING_AGE_MS;
+		if (run.nextWarmAt > deadline) return undefined;
+		const lastRefreshAt = run.nextWarmAt + Math.floor((deadline - run.nextWarmAt) / run.delayMs) * run.delayMs;
+		return lastRefreshAt + run.ttlMs;
 	}
 
 	/** Keep the prompt cache entry written by `request` warm while `isCurrent` holds. */
@@ -252,7 +325,7 @@ export class CacheWarmer {
 		run.phase = "idle";
 		const deadline = run.startedAt + MAX_IDLE_WARMING_AGE_MS;
 		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
-			this.stop("30-minute idle safety limit reached");
+			this.stop("45-minute idle safety limit reached");
 		}
 	}
 
@@ -262,6 +335,7 @@ export class CacheWarmer {
 		if (!run) return;
 		const reason = this.getModeStopReason(run);
 		if (reason) this.stop(reason);
+		else this.onStatusChanged?.();
 	}
 
 	cancel(): void {
@@ -279,6 +353,7 @@ export class CacheWarmer {
 	private stop(reason: string, stopped?: Pick<CacheWarmingStatus, "decision" | "extensionOverride">): void {
 		this.clearRun();
 		this.inactive = { state: "inactive", reason, ...stopped };
+		this.onStatusChanged?.();
 	}
 
 	private schedule(run: ActiveRun): void {
@@ -290,15 +365,17 @@ export class CacheWarmer {
 		run.refreshDeadlineAt = run.nextWarmAt + Math.floor((run.ttlMs - run.delayMs) / 2);
 		const deadline = run.startedAt + (run.phase === "idle" ? MAX_IDLE_WARMING_AGE_MS : MAX_WARMING_AGE_MS);
 		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
-			this.stop(run.phase === "idle" ? "30-minute idle safety limit reached" : "one-hour safety limit reached");
+			this.stop(run.phase === "idle" ? "45-minute idle safety limit reached" : "one-hour safety limit reached");
 			return;
 		}
 		run.timer = setTimeout(() => void this.refresh(run), Math.max(0, run.nextWarmAt - Date.now()));
 		run.timer.unref?.();
+		this.onStatusChanged?.();
 	}
 
 	private async refresh(run: ActiveRun): Promise<void> {
 		run.timer = undefined;
+		this.onStatusChanged?.();
 		if (!this.validateRun(run)) return;
 		if (this.refreshDeadlineMissed(run)) return;
 		const decision = this.evaluate(run);

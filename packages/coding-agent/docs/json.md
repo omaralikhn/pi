@@ -122,6 +122,7 @@ Use `toolCallId` to correlate the lifecycle. `partialResult` is the latest parti
 | `entry_appended` | `entry` | An extension appended a custom session entry through `pi.appendEntry()`. |
 | `session_info_changed` | `name` | The session display name changed. An absent `name` means it was cleared. |
 | `thinking_level_changed` | `level` | The active thinking level changed. |
+| `cache_status` | `cache` | The estimated prompt cache expiry changed, after an assistant message, a cache-warming refresh or stop, a model change, or a tree navigation. `cache` uses the [`get_session_stats` cache shape](rpc-commands.md#get_session_stats). Pi skips a payload that matches the last one apart from `generatedAt`. |
 
 The `entry` value uses a persisted [session entry type](session-format.md#entry-types).
 
