@@ -6,7 +6,7 @@
  */
 
 import { createInterface } from "node:readline";
-import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
+import { type Api, type ImageContent, type Model, modelsAreEqual } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
@@ -50,6 +50,7 @@ import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import { captureProviderContext, formatProviderContextReport } from "./core/provider-context-report.ts";
+import { ProviderLoginError } from "./core/provider-login-store.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
 import {
 	formatMissingSessionCwdPrompt,
@@ -62,6 +63,7 @@ import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/setti
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+import { getBranchSelection } from "./core/virtual-models.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
@@ -567,6 +569,28 @@ async function promptForMissingSessionCwd(
 	]);
 }
 
+/** Selects a login in memory, because `setModel` would save it as the default for every new session. */
+async function applyLoginFlag(
+	modelRuntime: ModelRuntime,
+	sessionManager: SessionManager,
+	model: Model<Api>,
+	loginName: string | undefined,
+): Promise<void> {
+	await modelRuntime.restoreNamedLogin(model.provider, loginName);
+	// NOTE: restoreNamedLogin skips a login that is already active, so this
+	//       refuses one whose environment variable is empty.
+	if (loginName !== undefined) await modelRuntime.getAuth(model.provider);
+
+	// NOTE: createAgentSession records the selection of a new session only.
+	if (sessionManager.buildSessionContext().messages.length === 0) return;
+	const recorded = getBranchSelection(sessionManager.getBranch(), (provider, modelId) =>
+		modelRuntime.getModel(provider, modelId),
+	);
+	if (recorded?.provider !== model.provider || recorded.modelId !== model.id || recorded.loginName !== loginName) {
+		sessionManager.appendModelChange(model.provider, model.id, loginName);
+	}
+}
+
 export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 }
@@ -837,6 +861,15 @@ export async function main(args: string[], options?: MainOptions) {
 				});
 			} else {
 				await modelRuntime.setRuntimeApiKey(sessionOptions.model.provider, parsed.apiKey);
+			}
+		}
+
+		if ((parsed.login !== undefined || parsed.noLogin) && sessionOptions.model) {
+			try {
+				await applyLoginFlag(modelRuntime, sessionManager, sessionOptions.model, parsed.login);
+			} catch (error) {
+				if (!(error instanceof ProviderLoginError)) throw error;
+				diagnostics.push({ type: "error", message: error.message });
 			}
 		}
 

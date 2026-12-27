@@ -230,6 +230,40 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("login flags", () => {
+		test("parses --login and --no-login beside --model", () => {
+			expect(parseArgs(["--model", "openai/gpt-5.5", "--login", "work"])).toEqual({
+				model: "openai/gpt-5.5",
+				login: "work",
+				messages: [],
+				fileArgs: [],
+				unknownFlags: new Map(),
+				diagnostics: [],
+			});
+			expect(parseArgs(["--no-login", "--model", "openai/gpt-5.5"])).toEqual({
+				model: "openai/gpt-5.5",
+				noLogin: true,
+				messages: [],
+				fileArgs: [],
+				unknownFlags: new Map(),
+				diagnostics: [],
+			});
+		});
+
+		test.each([
+			{ args: ["--login", "work"], message: "--login requires --model" },
+			{ args: ["--no-login"], message: "--no-login requires --model" },
+			{ args: ["--model", "gpt-5.5", "--login"], message: "--login requires a login name" },
+			{ args: ["--login", "--model", "gpt-5.5"], message: "--login requires a login name" },
+			{
+				args: ["--model", "gpt-5.5", "--login", "work", "--no-login"],
+				message: "--login cannot be combined with --no-login",
+			},
+		])("refuses $args", ({ args, message }) => {
+			expect(parseArgs(args).diagnostics).toEqual([{ type: "error", message }]);
+		});
+	});
+
 	describe("--no-session flag", () => {
 		test("parses --no-session flag", () => {
 			const result = parseArgs(["--no-session"]);

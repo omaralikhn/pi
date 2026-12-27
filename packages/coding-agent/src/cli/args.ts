@@ -14,6 +14,8 @@ export interface Args {
 	provider?: string;
 	model?: string;
 	apiKey?: string;
+	login?: string;
+	noLogin?: boolean;
 	systemPrompt?: string;
 	appendSystemPrompt?: string[];
 	thinking?: ThinkingLevel;
@@ -118,6 +120,16 @@ export function parseArgs(args: string[]): Args {
 			result.model = args[++i];
 		} else if (arg === "--api-key" && i + 1 < args.length) {
 			result.apiKey = args[++i];
+		} else if (arg === "--login") {
+			const loginName = args[i + 1];
+			if (loginName === undefined || loginName.startsWith("-")) {
+				result.diagnostics.push({ type: "error", message: "--login requires a login name" });
+			} else {
+				result.login = loginName;
+				i++;
+			}
+		} else if (arg === "--no-login") {
+			result.noLogin = true;
 		} else if (arg === "--system-prompt" && i + 1 < args.length) {
 			result.systemPrompt = args[++i];
 		} else if (arg === "--append-system-prompt" && i + 1 < args.length) {
@@ -262,6 +274,15 @@ export function parseArgs(args: string[]): Args {
 		}
 	}
 
+	if (result.login !== undefined && result.noLogin) {
+		result.diagnostics.push({ type: "error", message: "--login cannot be combined with --no-login" });
+	} else if ((result.login !== undefined || result.noLogin) && result.model === undefined) {
+		result.diagnostics.push({
+			type: "error",
+			message: `${result.noLogin ? "--no-login" : "--login"} requires --model`,
+		});
+	}
+
 	return result;
 }
 
@@ -297,6 +318,8 @@ ${chalk.bold("Options:")}
   --provider <name>              Provider to search for --model (requires --model)
   --model <pattern>              Model pattern or ID (supports "provider/id" and optional ":<thinking>")
   --api-key <key>                API key (defaults to env vars)
+  --login <name>                 Use a named login of the --model provider for this process only
+  --no-login                     Use the --model provider's ordinary credential for this process only
   --system-prompt <text>         System prompt (default: coding assistant prompt)
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
   --mode <mode>                  Output mode: text (default), json, or rpc

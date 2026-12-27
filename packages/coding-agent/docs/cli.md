@@ -66,6 +66,10 @@ See [Choose a Model](models.md) for model selection and [Providers](providers.md
   Selects by exact ID or fuzzy ID/name match. It accepts `provider/id` and an optional `:<thinking>` suffix.
 - `--api-key <key>`<br>
   Uses a non-persistent API-key override. It requires a model selected through `--model` or `--models`.
+- `--login <name>`<br>
+  Uses a [named login](models.md) of the selected model's provider for this process, without changing the default login. It requires `--model`.
+- `--no-login`<br>
+  Uses the provider's ordinary credential for this process, even while a named login is active. It requires `--model` and cannot be combined with `--login`.
 - `--thinking <level>`<br>
   Sets `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. It overrides a `--model` suffix and is clamped to the model's capabilities.
 - `--models <patterns>`<br>
