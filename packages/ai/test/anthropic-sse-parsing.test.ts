@@ -597,6 +597,13 @@ describe("Anthropic raw SSE parsing", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.rawStopReason).toBe("refusal");
 		expect(result.errorMessage).toBe(explanation);
+		expect(result.diagnostics).toEqual([
+			{
+				type: "anthropic_stop_details",
+				timestamp: expect.any(Number),
+				details: { type: "refusal", category: "cyber", explanation },
+			},
+		]);
 	});
 
 	it("preserves sensitive stop reasons with a descriptive error message", async () => {

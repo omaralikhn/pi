@@ -822,6 +822,13 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						if (stopReasonResult.errorMessage) {
 							output.errorMessage = stopReasonResult.errorMessage;
 						}
+						if (event.delta.stop_details) {
+							appendAssistantMessageDiagnostic(output, {
+								type: "anthropic_stop_details",
+								timestamp: Date.now(),
+								details: { ...event.delta.stop_details },
+							});
+						}
 					}
 					// Only update usage fields if present (not null).
 					// Preserves input_tokens from message_start when proxies omit it in message_delta.
