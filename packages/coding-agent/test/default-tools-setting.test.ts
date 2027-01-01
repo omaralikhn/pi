@@ -9,8 +9,12 @@ import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { type CreateAgentSessionOptions, createAgentSession, type InlineExtension } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { createToolSearchExtension } from "../src/extensions/tool-search/index.ts";
 
-type ToolOptions = Pick<CreateAgentSessionOptions, "tools" | "excludeTools" | "noTools" | "customTools">;
+type ToolOptions = Pick<
+	CreateAgentSessionOptions,
+	"tools" | "excludeTools" | "noTools" | "customTools" | "sessionManager"
+>;
 
 describe("defaultTools setting", () => {
 	let tempDir: string;
@@ -154,6 +158,84 @@ describe("defaultTools setting", () => {
 		expect(toolLessSession.getAllTools()).toEqual([]);
 		expect(toolLessSession.getActiveToolNames()).toEqual([]);
 		toolLessSession.dispose();
+	});
+
+	describe("allowlist with tool_search", () => {
+		const registerTools: InlineExtension = (pi) => {
+			for (const name of ["direct_tool", "deferred_tool", "unused_deferred_tool", "unlisted_tool"]) {
+				pi.registerTool({
+					name,
+					label: name,
+					description: name,
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+					...(name.includes("deferred") ? { exposure: "deferred" as const } : {}),
+				});
+			}
+		};
+		const extensions = [createToolSearchExtension(), registerTools];
+		const tools = ["read", "direct_tool", "deferred_tool", "unused_deferred_tool", "tool_search"];
+
+		it("declares only the listed direct tools and keeps the deferred ones loadable", async () => {
+			const session = await createSession([], { tools }, extensions);
+
+			expect(session.getActiveToolNames().sort()).toEqual(["direct_tool", "read", "tool_search"]);
+			expect(
+				session
+					.getAllTools()
+					.map((tool) => tool.name)
+					.sort(),
+			).toEqual(["deferred_tool", "direct_tool", "read", "tool_search", "unused_deferred_tool"]);
+			session.dispose();
+		});
+
+		it("keeps a loaded tool on reload", async () => {
+			const session = await createSession([], { tools }, extensions);
+			session.setActiveToolsByName([...session.getActiveToolNames(), "deferred_tool"]);
+			await session.reload();
+
+			expect(session.getActiveToolNames().sort()).toEqual(["deferred_tool", "direct_tool", "read", "tool_search"]);
+			session.dispose();
+		});
+
+		it("restores a loaded tool when the session resumes", async () => {
+			const sessionManager = SessionManager.inMemory(tempDir);
+			sessionManager.appendMessage({
+				role: "system",
+				content: "",
+				toolsAdded: ["read", "direct_tool", "deferred_tool", "tool_search"].map((name) => ({
+					name,
+					description: name,
+					parameters: Type.Object({}),
+				})),
+				timestamp: 1,
+			});
+			const session = await createSession([], { tools, sessionManager }, extensions);
+
+			expect(session.getActiveToolNames().sort()).toEqual(["deferred_tool", "direct_tool", "read", "tool_search"]);
+			session.dispose();
+		});
+
+		it("declares direct tools added to the list after the resumed session was written", async () => {
+			const sessionManager = SessionManager.inMemory(tempDir);
+			sessionManager.appendMessage({
+				role: "system",
+				content: "",
+				toolsAdded: [{ name: "read", description: "read", parameters: Type.Object({}) }],
+				timestamp: 1,
+			});
+			const session = await createSession([], { tools, sessionManager }, extensions);
+
+			expect(session.getActiveToolNames().sort()).toEqual(["direct_tool", "read", "tool_search"]);
+			session.dispose();
+		});
+
+		it("declares every listed tool without tool_search", async () => {
+			const session = await createSession([], { tools: ["read", "deferred_tool"] }, extensions);
+
+			expect(session.getActiveToolNames().sort()).toEqual(["deferred_tool", "read"]);
+			session.dispose();
+		});
 	});
 
 	describe("reload", () => {

@@ -69,7 +69,8 @@ export interface CreateAgentSessionOptions {
 	 * selection when configured. Otherwise it enables the default built-in tools
 	 * (read, bash, edit, write). Extension/custom tools remain enabled unless
 	 * `noTools` changes that default. When provided, only the listed tool names are
-	 * enabled.
+	 * enabled. A list that includes `tool_search` leaves its `deferred` and `codemode`
+	 * tools undeclared until `tool_search` loads them.
 	 */
 	tools?: string[];
 	/** Optional denylist of tool names to disable. Applies after `tools` when both are provided. */
@@ -272,15 +273,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const allowedToolNames = options.tools ?? (options.noTools === "all" ? [] : undefined);
 	const excludedToolNames = options.excludeTools;
 	const excludedToolNameSet = excludedToolNames ? new Set(excludedToolNames) : undefined;
-	const initialActiveToolNames =
+	// An allowlist that names `tool_search` only limits which tools exist. Like the default selection,
+	// it leaves `deferred` and `codemode` tools undeclared until they load, and a resumed session
+	// restores the tools it had loaded.
+	const loadsToolsOnDemand = options.tools?.includes("tool_search") ?? false;
+	const restoresTools =
 		hasExistingSession &&
-		options.tools === undefined &&
+		(options.tools === undefined || loadsToolsOnDemand) &&
 		options.noTools === undefined &&
-		options.excludeTools === undefined
-			? undefined
-			: (options.tools ?? (options.noTools ? [] : (configuredDefaultToolNames ?? DEFAULT_TOOL_NAMES))).filter(
-					(name) => !excludedToolNameSet?.has(name),
-				);
+		options.excludeTools === undefined;
+	const selectedToolNames = loadsToolsOnDemand
+		? []
+		: (options.tools ?? (options.noTools ? [] : (configuredDefaultToolNames ?? DEFAULT_TOOL_NAMES)));
+	const initialActiveToolNames = restoresTools
+		? undefined
+		: selectedToolNames.filter((name) => !excludedToolNameSet?.has(name));
 
 	// Create convertToLlm wrapper that filters images if blockImages is enabled (defense-in-depth)
 	const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {

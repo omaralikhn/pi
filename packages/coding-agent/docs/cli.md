@@ -121,7 +121,7 @@ pi --tools read,grep,find,ls --print "Review this project"
 See [Settings](settings.md#tools) for configuring the default tool selection.
 
 - `-t`, `--tools <list>`<br>
-  Replaces the default selection with a comma-separated allowlist of built-in, extension, or custom tools.
+  Replaces the default selection with a comma-separated allowlist of built-in, extension, or custom tools. A list that includes `tool_search` leaves its deferred tools undeclared until [tool search](#tool-search) loads them.
 - `-xt`, `--exclude-tools <list>`<br>
   Disables comma-separated tool names after all other selection options.
 - `-nbt`, `--no-builtin-tools`<br>

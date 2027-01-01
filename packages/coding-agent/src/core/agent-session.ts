@@ -506,7 +506,11 @@ export class AgentSession {
 			activeToolNames: this._initialActiveToolNames,
 			includeAllExtensionTools: true,
 		});
-		if (this._initialActiveToolNames === undefined) this._restoreToolsFromTranscript();
+		if (this._initialActiveToolNames === undefined) {
+			this._restoreToolsFromTranscript();
+			// An allowlist may have gained tools since the transcript was written. The refresh declares the direct ones.
+			if (this._allowedToolNames) this._refreshToolRegistry();
+		}
 	}
 
 	get modelRuntime(): ModelRuntime {
